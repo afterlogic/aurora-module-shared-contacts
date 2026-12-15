@@ -323,24 +323,15 @@ class Module extends \Aurora\System\Module\AbstractModule
 
             $principalUri = Constants::PRINCIPALS_PREFIX . $oUser->PublicId;
 
-            // The ids have to be literal and the filter has to be on contacts_cards: this way the
-            // optimizer uses its AddressBookId index and reads adav_cards only for the found contacts
-            $query = Capsule::connection()->table('adav_shared_addressbooks')
-                ->leftJoin('adav_addressbooks', 'adav_shared_addressbooks.addressbook_id', '=', 'adav_addressbooks.id')
-                ->where('adav_addressbooks.principaluri', '<>', $principalUri)
-                ->where('adav_shared_addressbooks.principaluri', $principalUri);
-
-            if ($aArgs['Storage'] === StorageType::Shared && isset($aArgs['AddressBookId'])) {
-                $query->where('addressbook_id', (int) $aArgs['AddressBookId']);
-            }
-
-            $ids = $query->pluck('addressbook_id')->map(function ($id) {
-                return (int) $id;
-            })->all();
+            $addressBookId = isset($aArgs['AddressBookId']) ? (int) $aArgs['AddressBookId'] : null;
+            $access = $this->getSharedAddressBookAccess($principalUri, $addressBookId ?: null);
+            $ids = array_keys(array_filter($access, static function ($permission) {
+                return in_array($permission, [Access::Read, Access::Write], true);
+            }));
 
             if ($aArgs['Storage'] === StorageType::All && empty($aArgs['AddressBookId'])) {
                 $addressbook = $this->GetSharedWithAllAddressbook($oUser->Id);
-                if ($addressbook) {
+                if ($addressbook && !isset($access[(int) $addressbook['id']])) {
                     $ids[] = (int) $addressbook['id'];
                 }
             }
@@ -894,58 +885,54 @@ class Module extends \Aurora\System\Module\AbstractModule
         }
     }
 
+    private function getSharedAddressBookAccess($principalUri, $addressBookId)
+    {
+        $query = Capsule::connection()->table('adav_shared_addressbooks')
+            ->join('adav_addressbooks', 'adav_shared_addressbooks.addressbook_id', '=', 'adav_addressbooks.id')
+            ->where('adav_addressbooks.principaluri', '<>', $principalUri)
+            ->where('adav_shared_addressbooks.principaluri', $principalUri);
+
+        if ($addressBookId !== null) {
+            $query->where('addressbook_id', $addressBookId);
+        }
+
+        $personalAccess = [];
+        $groupAccess = [];
+        foreach ($query->get(['addressbook_id', 'access', 'group_id']) as $share) {
+            $id = (int) $share->addressbook_id;
+            $permission = (int) $share->access;
+            if (!in_array($permission, [Access::Read, Access::Write], true)) {
+                $permission = Access::NoAccess;
+            }
+            if ((int) $share->group_id === 0) {
+                $personalAccess[$id] = min($personalAccess[$id] ?? Access::Read, $permission);
+            } elseif (($groupAccess[$id] ?? Access::NoAccess) === Access::NoAccess || $permission === Access::Write) {
+                $groupAccess[$id] = $permission;
+            }
+        }
+
+        // A direct share overrides grants inherited from groups, including a direct denial.
+        return $personalAccess + $groupAccess;
+    }
+
     public function onAfterCheckAccessToAddressBook(&$aArgs, &$mResult)
     {
         if (isset($aArgs['User'], $aArgs['AddressBookId'])) {
-            $query = Capsule::connection()->table('adav_addressbooks')
-                ->select('adav_addressbooks.id', 'adav_shared_addressbooks.access', 'adav_shared_addressbooks.group_id')
-                ->leftJoin('adav_shared_addressbooks', 'adav_addressbooks.id', '=', 'adav_shared_addressbooks.addressbook_id')
-                ->where('adav_shared_addressbooks.principaluri', Constants::PRINCIPALS_PREFIX . $aArgs['User']->PublicId)
-                ->where('adav_addressbooks.id', $aArgs['AddressBookId']);
-            $abooks = $query->get();
-
-            $val = null;
-            foreach ($abooks as $abook) {
-                if ($val) {
-                    $iAccess = $val['Access'];
-                    if ($val['GroupId'] === 0 && $iAccess === Access::NoAccess) {
-                        continue;
-                    }
-                    $iNewAccess = $abook->access;
-                    if ((int) $abook->group_id === 0) { //personal sharing
-                        $val['Access'] = $iNewAccess;
-                    } else { // group sharing
-                        if ($iNewAccess !== Access::Read) {
-                            if ($iAccess < $iNewAccess || $iNewAccess === Access::NoAccess) {
-                                $val['Access'] = $iNewAccess;
-                            }
-                        } elseif ($iAccess !== Access::Write) {
-                            $val['Access'] = $iNewAccess;
-                        }
-                    }
-                }
-
-                $val = [
-                    'Access' => (int) $abook->access,
-                    'GroupId' => (int) $abook->group_id
-                ];
-            }
-            if ($val) {
-                $access = $val['Access'];
-                $mResult = ($access === Access::Write || $access === $aArgs['Access']);
-
+            $id = (int) $aArgs['AddressBookId'];
+            $principalUri = Constants::PRINCIPALS_PREFIX . $aArgs['User']->PublicId;
+            $access = $this->getSharedAddressBookAccess($principalUri, $id);
+            if (isset($access[$id])) {
+                $mResult = $access[$id] !== Access::NoAccess &&
+                    ($access[$id] === Access::Write || $access[$id] === $aArgs['Access']);
                 return true;
-            } else {
-                if (isset($aArgs['User'], $aArgs['AddressBookId'])) {
-                    $addressbook = $this->GetSharedWithAllAddressbook($aArgs['User']->Id);
-                    if ($addressbook && $addressbook['id'] == $aArgs['AddressBookId']) {
-                        $mResult = true;
-
-                        return $mResult;
-                    }
-                }
             }
-        };
+
+            $addressbook = $this->GetSharedWithAllAddressbook($aArgs['User']->Id);
+            if ($addressbook && (int) $addressbook['id'] === $id) {
+                $mResult = true;
+                return true;
+            }
+        }
     }
 
     /**
